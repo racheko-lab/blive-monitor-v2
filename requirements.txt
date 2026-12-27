@@ -7,7 +7,7 @@
 # （logging / logging.handlers.RotatingFileHandler / json / os），无新增第三方依赖。
 #
 # Python 版本要求: 3.8+
-playwright==1.58.0
+playwright==1.66.1
 
 # ===== 阶段四后端依赖 =====
 # Web 框架（sync def 路由 + 线程池）；与 sync SQLAlchemy 零冲突。
