@@ -29,9 +29,11 @@ SSR HTML 里没有可靠状态位；而 open.douyucdn.cn 是官方公开的 CDN 
     url = https://www.douyu.com/{room_id}
 """
 
+import gzip
 import json
 import logging
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
@@ -64,6 +66,10 @@ RE_PAGE_RID = re.compile(r'"rid"\s*:\s*"?(\d+)')
 
 #: 靓号在 RoomApi 上的「占位壳」特征：公开接口只认真实房间 ID，
 #: 传靓号会返回一个已注销样式的空壳（不是该靓号真的注销了）。
+#: 已知靓号 -> 真实房间号（解析成功后固化，避免每轮抓大页面解析；
+#: 映射失效时仍会走页面解析兜底）。rooms.json 里的 id 保持靓号不变。
+KNOWN_PRETTY_IDS = {"15000": "796449"}
+
 PLACEHOLDER_OWNER_NAME = "用户已注销"
 PLACEHOLDER_START_PREFIX = "1970-01-01"
 
@@ -90,21 +96,36 @@ class DouyuAdapter(PlatformAdapter):
 
     def _http_get_json(self, url: str, timeout: int = 10) -> Dict[str, Any]:
         """GET + JSON 解析。非 JSON / HTTP 错误一律抛 AdapterError（不静默降级）。"""
+        # 只声明 gzip：本机出口代理截断大响应，未压缩响应常 IncompleteRead，
+        # gzip 后体积大幅缩小可完整到达（"gzip, deflate" 实测会被协商成
+        # deflate 并同样截断，故只写 gzip）。
         req = urllib.request.Request(
             url,
             headers={
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Referer": "https://www.douyu.com/",
                 "Accept": "application/json,text/plain,*/*",
+                "Accept-Encoding": "gzip",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            raise AdapterError(f"斗鱼接口 HTTP {e.code}") from e
-        except Exception as e:  # noqa: BLE001  # 网络层异常统一归一
-            raise AdapterError(f"斗鱼接口请求失败: {e}") from e
+        last_err = None
+        for _attempt in range(3):  # 失败自动重试 2 次，间隔递增
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    body = r.read()
+                    enc = (r.headers.get("Content-Encoding") or "").lower()
+                    if enc == "gzip" or body[:2] == b"\x1f\x8b":
+                        body = gzip.decompress(body)
+                    raw = body.decode("utf-8", "replace")
+                break
+            except urllib.error.HTTPError as e:
+                raise AdapterError(f"斗鱼接口 HTTP {e.code}") from e
+            except Exception as e:  # noqa: BLE001  # 网络层异常统一归一
+                last_err = e
+                if _attempt < 2:
+                    time.sleep(1 + 2 * _attempt)
+        else:
+            raise AdapterError(f"斗鱼接口请求失败: {last_err}") from last_err
         try:
             obj = json.loads(raw)
         except Exception as e:  # noqa: BLE001  # 例如超大房间号返回纯文本 "Not Found"
@@ -137,10 +158,15 @@ class DouyuAdapter(PlatformAdapter):
         try:
             req = urllib.request.Request(
                 PRETTY_ID_PAGE.format(room_id=pretty_id),
-                headers={"User-Agent": UA_MOBILE, "Accept": "text/html"},
+                headers={"User-Agent": UA_MOBILE, "Accept": "text/html",
+                         "Accept-Encoding": "gzip"},
             )
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                html = r.read().decode("utf-8", "replace")
+                body = r.read()
+                enc = (r.headers.get("Content-Encoding") or "").lower()
+                if enc == "gzip" or body[:2] == b"\x1f\x8b":
+                    body = gzip.decompress(body)
+                html = body.decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             logger.warning("[douyu] 靓号 %s 页面抓取失败: %s", pretty_id, e)
             return None
@@ -201,9 +227,18 @@ class DouyuAdapter(PlatformAdapter):
         if not room_id.isdigit():
             raise AdapterError(f"斗鱼房间号必须为纯数字: {room_id!r}")
 
+        # 已知靓号直接用真实房间号查询，跳过占位壳 + 页面解析
+        known_real = KNOWN_PRETTY_IDS.get(room_id)
+        if known_real:
+            try:
+                data = self._fetch_room_data(known_real)
+                if not self._looks_like_pretty_id_placeholder(data):
+                    return self._room_from_data(room_id, data, resolved_id=known_real)
+            except AdapterError:
+                pass  # 映射可能失效，落到下面的常规解析路径
         data = self._fetch_room_data(room_id)
         if self._looks_like_pretty_id_placeholder(data):
-            real_id = self._resolve_pretty_id(room_id)
+            real_id = self._resolve_pretty_id(room_id) or known_real
             if not real_id or real_id == room_id:
                 raise AdapterError(
                     f"斗鱼房间 {room_id} 不可用（已注销，且靓号解析无结果）"

@@ -9,6 +9,7 @@
 数据中心 IP / 缺 Cookie 易触发风控，生产环境请按 docs/phase3_design.md §4.1 配置 credentials。
 """
 
+import gzip
 import json
 import logging
 import re
@@ -62,14 +63,20 @@ class KuaishouAdapter(PlatformAdapter):
     # ---- 网络（可被测试 monkeypatch）----
     def _http_get(self, url: str, headers: Optional[Dict[str, str]] = None,
                   timeout: int = 10) -> bytes:
-        hdr = {"User-Agent": _KUAISHOU_UA, "Referer": "https://live.kuaishou.com/"}
+        # 只声明 gzip：本机出口代理截断大响应（见 check_status.fetch_with_retry）
+        hdr = {"User-Agent": _KUAISHOU_UA, "Referer": "https://live.kuaishou.com/",
+               "Accept-Encoding": "gzip"}
         if self.cookie:
             hdr["Cookie"] = self.cookie
         if headers:
             hdr.update(headers)
         req = urllib.request.Request(url, headers=hdr)
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
+            raw = r.read()
+            enc = (r.headers.get("Content-Encoding") or "").lower()
+            if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw
 
     # ---------- 直播 ----------
     def fetch_room_status(self, room_id: str) -> RoomModel:

@@ -9,6 +9,8 @@ B站/抖音直播状态检测（GitHub Actions 用）
 - 更新 status.json / state.json / history.json / tracking.json
 """
 
+import gzip
+import http.cookiejar
 import json
 import os
 import re
@@ -99,7 +101,9 @@ def load_config() -> Dict[str, Any]:
             logger.error("加载 rooms.json 失败: %s", e)
 
     # 推送配置：多通道（serverchan/wecom/pushplus/bark/telegram），兼容旧 sendkey
-    raw_config = os.environ.get("BLIVE_CONFIG", "{}")
+    # GitHub Actions 中转运行时不推送（本机监控负责推送，避免重复通知）
+    raw_config = "{}" if os.environ.get("GITHUB_ACTIONS") == "true" \
+        else os.environ.get("BLIVE_CONFIG", "{}")
     push_cfg = load_push_cfg(raw_config)
     # A3 静默时段：从 BLIVE_CONFIG.silence 解析（无则 {}，不静默）
     silence_cfg = load_silence_cfg(raw_config)
@@ -137,7 +141,10 @@ def fetch_with_retry(
         Exception: 所有重试都失败时抛出最后一次异常
     """
     last_err: Optional[Exception] = None
-    base_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    # 只声明 gzip（不要加 deflate/br）：本机出口代理会截断大响应，抖音页面
+    # 未压缩约 900KB 常被截断（IncompleteRead），gzip 后约 170KB 可完整到达；
+    # 实测 "gzip, deflate" 会被协商成 deflate 并同样截断，故只写 gzip。
+    base_headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         base_headers.update(headers)
 
@@ -145,12 +152,17 @@ def fetch_with_retry(
         try:
             req = urllib.request.Request(url, headers=base_headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                raw = resp.read()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+                if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                return raw
         except Exception as e:
             last_err = e
             if i < retries:
-                logger.debug("请求失败，%d秒后重试 (%d/%d): %s", 1, i + 1, retries, e)
-                time.sleep(1)
+                wait = 1 + 2 * i  # 递增间隔：1s、3s、5s...
+                logger.debug("请求失败，%d秒后重试 (%d/%d): %s", wait, i + 1, retries, e)
+                time.sleep(wait)
 
     assert last_err is not None
     raise last_err
@@ -337,6 +349,8 @@ def fetch_douyin(web_rid: str) -> Dict[str, Any]:
                 "Accept": "text/html,application/xhtml+xml",
                 "Accept-Language": "zh-CN,zh;q=0.9",
             },
+            retries=2,  # 失败自动重试 2 次（间隔递增，见 fetch_with_retry）
+            timeout=15,
         )
         html = raw.decode("utf-8", errors="replace")
     except Exception as e:
@@ -397,17 +411,232 @@ def fetch_douyin(web_rid: str) -> Dict[str, Any]:
         logger.debug("抖音策略3成功 (page_text): %s", web_rid)
         return result
 
-    # 所有策略都失败，默认返回离线状态
+    # 所有策略都失败：页面拿到了但解析不出状态，标 error 而非假 offline
+    # （假 offline 会漏报开播、污染历史；error 在看板上可见且不触发推送）
     logger.warning("抖音所有提取策略都失败: %s", web_rid)
     return {
-        "status": "offline",
-        "title": "",
+        "status": "error",
+        "title": "获取失败: 抖音页面解析失败",
         "online": 0,
         "area": "",
         "nickname": nickname,
         "sec_uid": sec_uid,
         "time": now_str,
     }
+
+
+# 快手检测说明（2026-12-28 实测）：
+# 本机出口代理 IP 对 live.kuaishou.com/u/{id} 房间页是 IP 级风控：
+# 首页正常、房间页恒返回 errorType=请求过快（author 为空），与请求频率无关
+# （间隔 45 秒单次请求仍风控；移动 UA 返回无数据的 H5 空壳；
+#  liveroomDetail 接口 404；profile/public 未登录返回 result=2 降级空数据，
+#  living 恒 false 不可信）。降频只能避免加重，不能解除。
+# 可靠解法是带登录 Cookie 请求：把浏览器登录快手后的 Cookie 放到
+# 环境变量 KUAISHOU_COOKIE，或 deploy/kuaishou_cookie.txt（权限 600，
+# 内容为整串 Cookie，如 kuaishou.live.web_st=...; userId=...; did=...）。
+# 配置后 SSR 与 profile/public 兜底都会带上。未配置时如实标 error，绝不假 offline。
+_KS_OPENER = None
+_KS_COOKIE = None
+
+
+def _kuaishou_cookie() -> str:
+    global _KS_COOKIE
+    if _KS_COOKIE is None:
+        _KS_COOKIE = (os.environ.get("KUAISHOU_COOKIE") or "").strip()
+        if not _KS_COOKIE:
+            p = os.path.join(REPO_DIR, "deploy", "kuaishou_cookie.txt")
+            try:
+                with open(p, encoding="utf-8") as f:
+                    _KS_COOKIE = f.read().strip()
+            except OSError:
+                _KS_COOKIE = ""
+    return _KS_COOKIE
+
+
+def _kuaishou_headers(referer: str = "https://live.kuaishou.com/") -> Dict[str, str]:
+    h = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                  "image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip",
+        "Referer": referer,
+        "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", '
+                     '"Not_A Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    cookie = _kuaishou_cookie()
+    if cookie:
+        h["Cookie"] = cookie
+    return h
+
+
+def _kuaishou_opener():
+    global _KS_OPENER
+    if _KS_OPENER is None:
+        cj = http.cookiejar.CookieJar()
+        _KS_OPENER = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cj)
+        )
+        # 已有登录 Cookie 时无需再种匿名 did；无 Cookie 时访问首页种 did
+        if not _kuaishou_cookie():
+            try:
+                req = urllib.request.Request(
+                    "https://live.kuaishou.com/", headers=_kuaishou_headers()
+                )
+                with _KS_OPENER.open(req, timeout=15) as resp:
+                    resp.read()
+            except Exception as e:
+                logger.warning("[kuaishou] 首页种 cookie 失败: %s", e)
+    return _KS_OPENER
+
+
+def _kuaishou_get(url: str, headers: Optional[Dict[str, str]] = None) -> str:
+    req = urllib.request.Request(url, headers=headers or _kuaishou_headers())
+    with _kuaishou_opener().open(req, timeout=15) as resp:
+        raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _kuaishou_profile_public(rid: str, now_str: str) -> Optional[Dict[str, Any]]:
+    """profile/public 兜底：仅 result=1 且 author 有真实数据时才可信。
+
+    未登录/风控时返回 result=2、author 为空、living 恒 false，必须丢弃。
+    """
+    url = f"https://live.kuaishou.com/live_api/profile/public?principalId={rid}"
+    headers = _kuaishou_headers(referer=f"https://live.kuaishou.com/u/{rid}")
+    headers.update({"Accept": "application/json, text/plain, */*",
+                    "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors"})
+    try:
+        d = json.loads(_kuaishou_get(url, headers))
+    except Exception as e:
+        logger.warning("[kuaishou] profile/public 失败 (%s): %s", rid, e)
+        return None
+    data = d.get("data") or {}
+    if data.get("result") != 1:
+        return None
+    live = data.get("live") or {}
+    author = live.get("author") or {}
+    nickname = author.get("name") or ""
+    if not nickname and not author.get("id"):
+        return None
+    living = bool(live.get("living") or author.get("living")
+                  or live.get("playUrls"))
+    return {
+        "status": "live" if living else "offline",
+        "title": live.get("caption") or "",
+        "online": int(live.get("watchingCount") or 0),
+        "area": "",
+        "nickname": nickname,
+        "sec_uid": "",
+        "time": now_str,
+    }
+
+
+_KS_RELAY_CACHE = {"at": 0.0, "data": None}
+KS_RELAY_URL = ("https://raw.githubusercontent.com/racheko-lab/"
+                "blive-monitor-v2/main/status.json")
+
+
+def _kuaishou_relay(rid: str, now_str: str) -> Optional[Dict[str, Any]]:
+    """GitHub Actions 中转结果：本机 IP 被风控，借 Actions 干净 IP 检测。
+
+    workflow 每10分钟查一次并提交 kuaishou_status.json；数据超过30分钟
+    或条目本身是 error 时返回 None，交给直连兜底。
+    """
+    try:
+        if time.time() - _KS_RELAY_CACHE["at"] > 300:
+            req = urllib.request.Request(
+                KS_RELAY_URL, headers={"User-Agent": DEFAULT_USER_AGENT,
+                                       "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+                if raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+            _KS_RELAY_CACHE["data"] = json.loads(raw.decode("utf-8"))
+            _KS_RELAY_CACHE["at"] = time.time()
+        data = _KS_RELAY_CACHE["data"] or {}
+        updated = datetime.strptime(data.get("updated", ""),
+                                    "%Y-%m-%d %H:%M:%S")
+        age_min = (bjnow().replace(tzinfo=None) - updated).total_seconds() / 60
+        rooms = data.get("rooms") or []
+        if isinstance(rooms, dict):
+            entry = rooms.get(rid)
+        else:
+            entry = next((r for r in rooms
+                          if r.get("platform") == "kuaishou"
+                          and str(r.get("id")) == str(rid)), None)
+        if not entry or entry.get("status") == "error" or age_min > 30:
+            if entry and age_min > 30:
+                logger.warning("[kuaishou] 中转数据已过期 %.0f 分钟 (%s)",
+                               age_min, rid)
+            return None
+        return {"status": entry["status"], "title": entry.get("title", ""),
+                "online": int(entry.get("online") or 0), "area": "",
+                "nickname": entry.get("nickname", ""), "sec_uid": "",
+                "time": now_str}
+    except Exception as e:
+        logger.warning("[kuaishou] 中转拉取失败 (%s): %s", rid, e)
+        return None
+
+
+def fetch_kuaishou(rid: str) -> Dict[str, Any]:
+    """快手直播间检测：优先 GitHub Actions 中转，直连 SSR 兜底。
+
+    风控（errorType=请求过快）时不重试——重试只会加重风控；
+    配置了登录 Cookie 时再用 profile/public 兜底一次。
+    拿不到真实数据一律标 error，绝不假 offline。
+    """
+    now_str = bjnow().strftime("%Y-%m-%d %H:%M:%S")
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        relay = _kuaishou_relay(rid, now_str)
+        if relay:
+            return relay
+    try:
+        html = _kuaishou_get(f"https://live.kuaishou.com/u/{rid}")
+    except Exception as e:
+        html = ""
+        last_err = str(e)
+    else:
+        err_m = re.search(r'"errorType":\{"type":\d+,"title":"([^"]+)"', html)
+        is_living_m = re.search(r'"isLiving":(true|false)', html)
+        ls_id_m = re.search(r'"liveStream":\{"id":"([^"]+)"', html)
+        au_m = re.search(r'"author":\{"id":"([^"]*)","name":"([^"]*)"', html)
+        cap_m = re.search(r'"liveStream":\{[^}]*?"caption":"([^"]+)"', html, re.S)
+        wc_m = re.search(r'"watchingCount":"?(\d+)"?', html) or re.search(
+            r'"roomCount":"?(\d+)"?', html
+        )
+        is_living = bool(is_living_m and is_living_m.group(1) == "true")
+        live_stream_id = ls_id_m.group(1) if ls_id_m else ""
+        nickname = au_m.group(2) if au_m else ""
+        if is_living or live_stream_id:
+            return {"status": "live",
+                    "title": cap_m.group(1) if cap_m else "",
+                    "online": int(wc_m.group(1)) if wc_m else 0,
+                    "area": "", "nickname": nickname, "sec_uid": "",
+                    "time": now_str}
+        if nickname or (au_m and au_m.group(1)):
+            return {"status": "offline",
+                    "title": cap_m.group(1) if cap_m else "",
+                    "online": 0, "area": "", "nickname": nickname,
+                    "sec_uid": "", "time": now_str}
+        last_err = err_m.group(1) if err_m else "快手页面无账号数据（疑似风控）"
+    if _kuaishou_cookie():
+        fallback = _kuaishou_profile_public(rid, now_str)
+        if fallback:
+            return fallback
+        last_err += "（登录 Cookie 可能已过期）"
+    logger.warning("快手直播检测失败 (%s): %s", rid, last_err)
+    return {"status": "error", "title": f"获取失败: {last_err}", "online": 0,
+            "area": "", "nickname": "", "sec_uid": "", "time": now_str}
 
 
 def fetch_douyu(rid: str) -> Dict[str, Any]:
@@ -505,13 +734,15 @@ def format_push_desp(
     name: str, platform: str, rid: str, result: Dict[str, Any]
 ) -> str:
     """格式化推送内容"""
-    platform_label = {"bilibili": "B站", "douyin": "抖音", "douyu": "斗鱼"}.get(platform, platform)
+    platform_label = {"bilibili": "B站", "douyin": "抖音", "douyu": "斗鱼", "kuaishou": "快手"}.get(platform, platform)
     if platform == "bilibili":
         live_url = f"https://live.bilibili.com/{rid}"
     elif platform == "douyin":
         live_url = f"https://live.douyin.com/{rid}"
     elif platform == "douyu":
         live_url = f"https://www.douyu.com/{rid}"
+    elif platform == "kuaishou":
+        live_url = f"https://live.kuaishou.com/u/{rid}"
     else:
         live_url = f"https://www.douyu.com/{rid}"
     now = bjnow().strftime("%Y-%m-%d %H:%M:%S")
@@ -568,6 +799,8 @@ def render_body(s: Dict[str, Any], event: str, cfg_all: Dict[str, Any]) -> str:
             url = f"https://live.douyin.com/{rid}"
         elif platform == "douyu":
             url = f"https://www.douyu.com/{rid}"
+        elif platform == "kuaishou":
+            url = f"https://live.kuaishou.com/u/{rid}"
         else:
             url = f"https://www.douyu.com/{rid}"
         tpl_ctx = {
@@ -751,9 +984,12 @@ def main() -> None:
                 result = fetch_douyin(rid)
             elif platform == "douyu":
                 result = fetch_douyu(rid)
+            elif platform == "kuaishou":
+                result = fetch_kuaishou(rid)
             else:
                 logger.warning("[%s] 未知平台，跳过检测: %s", name, platform)
-                result = {"status": "offline", "title": "", "online": 0, "time": now_str}
+                result = {"status": "error", "title": f"未知平台: {platform}",
+                          "online": 0, "area": "", "time": now_str}
 
         except Exception as e:
             logger.warning("[%s] 检测失败: %s", name, e)
@@ -770,7 +1006,7 @@ def main() -> None:
         display_name = name
         if platform == "douyin" and result.get("nickname") and result["nickname"] != name:
             display_name = result["nickname"]
-        elif platform == "douyu" and result.get("nickname") and result["nickname"] != name:
+        elif platform in ("douyu", "kuaishou") and result.get("nickname") and result["nickname"] != name:
             display_name = result["nickname"]
 
         logger.info(
@@ -873,6 +1109,14 @@ def main() -> None:
                 "account": rid,
             }
         )
+
+        # 顺序访问：账号之间间隔 2.5 秒，避免短时间密集请求触发平台风控
+        # （本循环本来就是逐个串行检测，无并发；B站走批量接口不逐个请求）
+        if platform == "kuaishou":
+            # 快手对本机出口 IP 风控敏感：账号间拉长到 15 秒，避免突发请求
+            time.sleep(15)
+        elif platform in ("douyin", "douyu"):
+            time.sleep(2.5)
 
     # Step 3: 合并推送（多通道分组投递：按通道路由聚合；同通道房间合为一条消息）
     # A3 静默时段：推送前拦截（仅跳过推送，不影响状态抓取与看板）——位置不变
@@ -1170,7 +1414,7 @@ def run_live_check(*, cfg_all: Dict[str, Any], persist: Any, now: Optional[datet
         display_name = name
         if platform == "douyin" and result.get("nickname") and result["nickname"] != name:
             display_name = result["nickname"]
-        elif platform == "douyu" and result.get("nickname") and result["nickname"] != name:
+        elif platform in ("douyu", "kuaishou") and result.get("nickname") and result["nickname"] != name:
             display_name = result["nickname"]
 
         logger.info("  [%s] %s - %s", display_name, result["status"], result.get("title", "")[:30])
