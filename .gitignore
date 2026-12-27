@@ -57,3 +57,7 @@ logs/
 
 # 原子写临时文件（common.save_json_file 产生，勿提交）
 *.json.tmp
+
+# 本机部署密钥，勿提交
+deploy/kuaishou_cookie.txt
+deploy/blive.env

@@ -292,6 +292,38 @@ def _extract_douyin_from_page_text(html: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _extract_douyin_no_room(html: str) -> Optional[Dict[str, Any]]:
+    """策略4: 账号存在但无直播间数据（从未开播/长期未播）
+
+    2026-12-28 实测 6 个账号（601914453 等）：页面完整、anchorInfo 有
+    昵称/id_str，但 roomId 为空、SSR 无 room 状态对象，GitHub Actions
+    那边同样解析失败，属账号特征而非 IP/网络问题。正常账号 roomId
+    非空；不存在的账号连 anchorInfo/昵称都没有。故 anchor 存在 +
+    roomId 为空 + 无直播中迹象 => offline（开播后 room 对象会出现，
+    策略1 会优先命中 live，不会漏报）。
+    """
+    anchor = re.search(
+        r'anchorInfo&quot;:\{&quot;nickname&quot;:&quot;([^&]+)&quot;'
+        r'.*?&quot;id_str&quot;:&quot;(\d+)&quot;',
+        html,
+    ) or re.search(
+        r'\\"anchorInfo\\":\{\\"nickname\\":\\"([^"\\]+)\\".*?\\"id_str\\":\\"(\d+)\\"',
+        html,
+    )
+    if not anchor:
+        return None
+    room_ids = re.findall(r'&quot;roomId&quot;:&quot;([^&]*)&quot;', html) + re.findall(
+        r'\\"roomId\\":\\"([^"\\]*)\\"', html
+    )
+    if (
+        room_ids
+        and all(not r or r.startswith("$") for r in room_ids)
+        and "正在直播" not in html
+    ):
+        return {"status": "offline", "title": "暂无直播（无直播间数据）", "online": 0}
+    return None
+
+
 def _extract_douyin_nickname(html: str) -> str:
     """提取主播昵称"""
     # 从 nickname 字段提取
@@ -409,6 +441,20 @@ def fetch_douyin(web_rid: str) -> Dict[str, Any]:
             }
         )
         logger.debug("抖音策略3成功 (page_text): %s", web_rid)
+        return result
+
+    # 策略4: 账号存在但无直播间数据（从未开播/长期未播）
+    result = _extract_douyin_no_room(html)
+    if result:
+        result.update(
+            {
+                "area": "",
+                "nickname": nickname,
+                "sec_uid": sec_uid,
+                "time": now_str,
+            }
+        )
+        logger.debug("抖音策略4成功 (no_room): %s", web_rid)
         return result
 
     # 所有策略都失败：页面拿到了但解析不出状态，标 error 而非假 offline
@@ -581,7 +627,8 @@ def _kuaishou_relay(rid: str, now_str: str) -> Optional[Dict[str, Any]]:
             return None
         return {"status": entry["status"], "title": entry.get("title", ""),
                 "online": int(entry.get("online") or 0), "area": "",
-                "nickname": entry.get("nickname", ""), "sec_uid": "",
+                "nickname": entry.get("nickname") or entry.get("name", ""),
+                "sec_uid": "",
                 "time": now_str}
     except Exception as e:
         logger.warning("[kuaishou] 中转拉取失败 (%s): %s", rid, e)
