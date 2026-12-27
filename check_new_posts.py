@@ -634,7 +634,9 @@ def main() -> None:
         return
 
     # 加载配置（推送渠道）：优先 BLIVE_CONFIG 环境变量，兼容旧 sendkey 写法
-    raw_config = os.environ.get("BLIVE_CONFIG", "{}")
+    # GitHub Actions 中转运行时不推送（本机监控拉取 post_tracking 后负责 Bark 推送，避免重复）
+    raw_config = "{}" if os.environ.get("GITHUB_ACTIONS") == "true" \
+        else os.environ.get("BLIVE_CONFIG", "{}")
     push_cfg = load_push_cfg(raw_config)
     # 完整配置（参与多通道路由）：供 dispatch_event 消费（A2）；legacy 单通道下等价于仅含 push 段
     cfg_all = json.loads(raw_config) if raw_config else {}
