@@ -46,6 +46,7 @@ from common import (
     should_skip_by_silence,
 )
 import common  # A2/A4 统一路由：common.resolve_channel（dispatch_event 同源）
+import pending_push  # 待投递队列：静默/失败后补投，避免基线前进导致永久漏推
 # 推送实现见 push_utils.py（直播监控与新作品监控共用）
 # 统一路由入口直接复用 push_utils.dispatch_event（与 check_status/auto_summary 同范式，不再本地薄封装）
 from push_utils import SendResult, load_push_cfg, channel_to_push_cfg, dispatch_event
@@ -634,9 +635,8 @@ def main() -> None:
         return
 
     # 加载配置（推送渠道）：优先 BLIVE_CONFIG 环境变量，兼容旧 sendkey 写法
-    # GitHub Actions 中转运行时不推送（本机监控拉取 post_tracking 后负责 Bark 推送，避免重复）
-    raw_config = "{}" if os.environ.get("GITHUB_ACTIONS") == "true" \
-        else os.environ.get("BLIVE_CONFIG", "{}")
+    # CI 与本机均按 BLIVE_CONFIG 投递；跨进程重复由 notify_dedup 远端账本幂等拦截
+    raw_config = os.environ.get("BLIVE_CONFIG", "{}")
     push_cfg = load_push_cfg(raw_config)
     # 完整配置（参与多通道路由）：供 dispatch_event 消费（A2）；legacy 单通道下等价于仅含 push 段
     cfg_all = json.loads(raw_config) if raw_config else {}
@@ -663,6 +663,10 @@ def main() -> None:
     # 推送前从远端拉取最新去重账本并合并，吸收并发 run 重叠导致的重复推送
     # （根因/修复见 notify_dedup 模块 docstring；push_to_remote 已保证 record 后立即回写）
     dedup_sync_from_remote()
+    # P0 补投：处理此前因静默 / 推送故障未能投递的新作品通知
+    pending_stats = pending_push.flush(cfg_all=cfg_all, silence_cfg=silence_cfg, now=bjnow())
+    if any(pending_stats.values()):
+        logger.info("待投递队列补投结果: %s", pending_stats)
 
     from playwright.sync_api import sync_playwright
 
@@ -869,9 +873,26 @@ def main() -> None:
                         f"👉 [打开 {name} 的主页]({aweme['video_url']})\n\n"
                         f"---\n检测时间: {now_str}"
                     )
+                def _queue_post_retry() -> None:
+                    """静默/失败时把新作品通知入队，后续轮次幂等补投。"""
+                    if not dedup_key:
+                        return
+                    tag = (entry.get("tags") or [None])[0] if entry.get("tags") else None
+                    pending_push.enqueue({
+                        "key": dedup_key,
+                        "kind": "post",
+                        "platform": "douyin",
+                        "rid": rid,
+                        "name": name,
+                        "ctx": {"platform": "douyin", "tag": tag, "event": "new_post"},
+                        "title": title,
+                        "desp": desp,
+                    })
+
                 if should_skip_by_silence(bjnow(), silence_cfg):
-                    # A3 静默时段：仅跳过推送，作品基线已正常记录
-                    logger.info("  [%s] 当前处于静默时段，暂缓新作品推送", name)
+                    # A3 静默时段：跳过即时推送，但事件入队，静默结束后补投
+                    logger.info("  [%s] 当前处于静默时段，新作品通知已入队待补投", name)
+                    _queue_post_retry()
                 else:
                     try:
                         # 统一路由 + 发送（每新作品独立路由到其通道，不跨房间聚合）
@@ -906,8 +927,11 @@ def main() -> None:
                                 now=bjnow(),
                                 push="pushed_fail",
                             )
+                            # 投递失败：入队待下轮补投（基线已前进，不能靠下一轮检测触发）
+                            _queue_post_retry()
                     except Exception as e:
                         logger.error("    → 推送异常: %s", e)
+                        _queue_post_retry()
 
             if do_update:
                 t["latest_aweme_id"] = aweme["aweme_id"]

@@ -17,7 +17,7 @@ import check_status as cs
     ("offline", "offline", False),
     ("live", "offline", False),
     ("live", "live", False),
-    ("error", "live", False),   # error→live 不推送，避免检测抖动误报
+    ("error", "live", True),    # P0：探测抖动/失败后恢复开播须推送，幂等交给 notify_dedup
     ("replay", "live", True),
     ("replay", "replay", False),
     ("offline", "error", False),

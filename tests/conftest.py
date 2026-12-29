@@ -19,5 +19,7 @@ def _isolate_dedup_ledger(tmp_path, monkeypatch):
     随未授权提交一并被剔除，这里补回以保证套件确定性。
     """
     import notify_dedup
+    import pending_push
     monkeypatch.setattr(notify_dedup, "LEDGER_FILE", str(tmp_path / "notify_dedup.json"))
+    monkeypatch.setattr(pending_push, "PENDING_FILE", str(tmp_path / "pending_push.json"))
 

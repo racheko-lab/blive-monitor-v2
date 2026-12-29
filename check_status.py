@@ -45,6 +45,8 @@ from log_utils import (
 )
 # 级联清理（history 孤儿）：固化阶段裁剪已删房间的残留日志
 import state_prune
+# 待投递队列：解耦「确认开播」与「推送成功」，保证静默/失败后可补推
+import pending_push
 
 # ==================== 常量配置 ====================
 
@@ -101,9 +103,8 @@ def load_config() -> Dict[str, Any]:
             logger.error("加载 rooms.json 失败: %s", e)
 
     # 推送配置：多通道（serverchan/wecom/pushplus/bark/telegram），兼容旧 sendkey
-    # GitHub Actions 中转运行时不推送（本机监控负责推送，避免重复通知）
-    raw_config = "{}" if os.environ.get("GITHUB_ACTIONS") == "true" \
-        else os.environ.get("BLIVE_CONFIG", "{}")
+    # CI 与本机均按 BLIVE_CONFIG 投递；跨进程重复由 notify_dedup 远端账本幂等拦截
+    raw_config = os.environ.get("BLIVE_CONFIG", "{}")
     push_cfg = load_push_cfg(raw_config)
     # A3 静默时段：从 BLIVE_CONFIG.silence 解析（无则 {}，不静默）
     silence_cfg = load_silence_cfg(raw_config)
@@ -749,11 +750,10 @@ def should_push(prev_status: Optional[str], curr_status: str) -> bool:
     """
     if curr_status == "offline" or curr_status == "error":
         return False
-    if prev_status is None:
-        return curr_status in ("live", "replay")
-
-    # 只有从「离线」状态变为「直播/回放」才推送（error 状态不触发，避免检测失败导致反复推送）
-    if prev_status == "offline" and curr_status in ("live", "replay"):
+    # 首次检测到、离线恢复、或上一轮检测失败（error/unknown）后恢复开播，均应触发推送。
+    # 幂等由 notify_dedup（2h 冷却 + 远端同步）保证，不再靠「屏蔽 error→live」防重复，
+    # 否则开播瞬间恰好一次探测失败就会永久漏推。
+    if prev_status in (None, "offline", "error", "unknown") and curr_status in ("live", "replay"):
         return True
     # 从回放变为直播，需要推送
     if prev_status == "replay" and curr_status == "live":
@@ -970,6 +970,10 @@ def main() -> None:
     # 推送前从远端拉取最新去重账本并合并，吸收并发 run 重叠导致的重复推送
     # （根因/修复见 notify_dedup 模块 docstring；push_to_remote 已保证 record 后立即回写）
     dedup_sync_from_remote()
+    # P0 补投：先处理此前因静默 / 推送故障未能投递的开播事件
+    pending_stats = pending_push.flush(cfg_all=cfg_all, silence_cfg=silence_cfg, now=now)
+    if any(pending_stats.values()):
+        logger.info("待投递队列补投结果: %s", pending_stats)
 
     # Step 1: 批量查询所有 B站房间
     bili_rooms = [(r, i) for i, r in enumerate(rooms) if r.get("platform", "bilibili") == "bilibili"]
@@ -1166,23 +1170,45 @@ def main() -> None:
             time.sleep(2.5)
 
     # Step 3: 合并推送（多通道分组投递：按通道路由聚合；同通道房间合为一条消息）
-    # A3 静默时段：推送前拦截（仅跳过推送，不影响状态抓取与看板）——位置不变
+    # 预建 queued 日志条目索引（platform_rid -> [log_entry]），静默/推送分支共用
+    queued_index: Dict[str, List[Dict[str, Any]]] = {}
+    for le in log_entries:
+        if le.get("push") == "queued":
+            queued_index.setdefault(
+                f"{le.get('platform')}_{le.get('rid')}", []
+            ).append(le)
+
+    def _queue_for_retry(items: List[Dict[str, Any]], title=None, desp=None, push_result="pushed_fail") -> None:
+        """未能即时投递的开播事件入队，下一轮由 pending_push.flush 幂等补投。"""
+        for s in items:
+            t = title if title is not None else format_push_title(s["name"], s["result"])
+            d = desp if desp is not None else render_body(s, "live_on", cfg_all)
+            room_ctx = {
+                "platform": s.get("platform", "bilibili"),
+                "tag": (s.get("tags") or [None])[0] if s.get("tags") else None,
+                "event": "live_on",
+            }
+            pending_push.enqueue({
+                "key": f"live:{s['platform']}_{s['rid']}",
+                "platform": s["platform"],
+                "rid": s["rid"],
+                "name": s["name"],
+                "ctx": room_ctx,
+                "title": t,
+                "desp": d,
+            })
+            for le in queued_index.get(f"{s['platform']}_{s['rid']}", []):
+                if le.get("push") == "queued":
+                    le["push"] = push_result
+
+    # A3 静默时段：推送前拦截，但事件必须入队，静默结束后补投（旧实现永久漏推）
     if should_skip_by_silence(now, silence_cfg):
-        logger.info("当前处于静默时段，暂缓推送（状态已正常抓取，看板不受影响）")
-        for le in log_entries:
-            if le["push"] == "queued":
-                le["push"] = "silenced"
+        logger.info("当前处于静默时段，暂缓推送（事件已入队待补投，看板不受影响）")
+        _queue_for_retry(newly_live, push_result="silenced")
     elif newly_live:
         try:
             # ---- 分组：按路由选通道；同通道房间归一组（路由确定性：每房间单通道）----
             groups: Dict[str, Dict[str, Any]] = {}
-            # 预建 queued 日志条目索引（platform_rid -> [log_entry]），按组结果精准标记
-            queued_index: Dict[str, List[Dict[str, Any]]] = {}
-            for le in log_entries:
-                if le.get("push") == "queued":
-                    queued_index.setdefault(
-                        f"{le.get('platform')}_{le.get('rid')}", []
-                    ).append(le)
 
             for s in newly_live:
                 room_ctx = {
@@ -1266,14 +1292,11 @@ def main() -> None:
                             "account": primary["rid"],
                         }
                     )
-                    for s in group_rooms:
-                        for le in queued_index.get(f"{s['platform']}_{s['rid']}", []):
-                            le["push"] = "pushed_fail"
+                    # 交付失败：整组入队，下一轮由 pending_push.flush 幂等补投
+                    _queue_for_retry(group_rooms, title=title, desp=desp, push_result="pushed_fail")
         except Exception as e:
             logger.error("推送异常: %s", e)
-            for le in log_entries:
-                if le["push"] == "queued":
-                    le["push"] = "push_error"
+            _queue_for_retry(newly_live, push_result="push_error")
 
     # 保存状态文件
     save_json_file(STATE_FILE, new_state)

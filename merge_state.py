@@ -214,6 +214,19 @@ def merge_history(local: list, remote: list) -> list:
     return merged
 
 
+def merge_pending_push(local: list, remote: list) -> list:
+    """合并待投递队列：按 key 去重，保留重试次数较多者，防止并发 run 互相覆盖漏推事件。"""
+    out: Dict[str, Any] = {}
+    for item in list(remote or []) + list(local or []):
+        if not isinstance(item, dict) or not item.get("key"):
+            continue
+        k = str(item["key"])
+        old = out.get(k)
+        if old is None or int(item.get("attempts") or 0) > int(old.get("attempts") or 0):
+            out[k] = item
+    return list(out.values())[-500:]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="合并本地与远端状态文件")
     parser.add_argument("ref", help="远端 ref（如 origin/master）")
@@ -230,6 +243,7 @@ def main() -> int:
         ("post_tracking.json", merge_post_tracking, False),
         ("post_rooms.json", merge_post_rooms, True),
         ("history.json", merge_history, True),
+        ("pending_push.json", merge_pending_push, True),
     ]
 
     changed = False

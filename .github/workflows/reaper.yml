@@ -45,5 +45,5 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Reap stuck runs
-        # 任何失败都只打印、不 fail：看门狗自己不该把仓库弄红
-        run: python3 tools/reap_stuck_runs.py || echo "reaper 运行失败（不影响监控）"
+        # 看门狗自身失败必须可见（否则并发组被僵尸 run 堵死且无告警）
+        run: python3 tools/reap_stuck_runs.py

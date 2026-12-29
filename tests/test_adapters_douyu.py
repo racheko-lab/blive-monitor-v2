@@ -254,16 +254,17 @@ def test_pretty_id_resolved_to_real_room(monkeypatch):
 
     def fake_json(url, timeout=10):
         calls.append(url)
-        return PRETTY_PLACEHOLDER if "/15000" in url else LIVE_PAYLOAD
+        return PRETTY_PLACEHOLDER if "/12345" in url else LIVE_PAYLOAD
 
     monkeypatch.setattr(ad, "_http_get_json", fake_json)
     monkeypatch.setattr(ad, "_resolve_pretty_id", lambda pid, timeout=10: "796449")
 
-    m = ad.fetch_room_status("15000")
+    # 用未固化的靓号 12345 走页面解析路径（15000 已在 KNOWN_PRETTY_IDS 中走快路径）
+    m = ad.fetch_room_status("12345")
     assert m.live_status is True
     assert m.name == "MrGemini"          # 来自真实房间 796449 的数据
-    assert m.room_id == "15000"          # 房间号保留靓号
-    assert m.url == "https://www.douyu.com/15000"
+    assert m.room_id == "12345"          # 房间号保留靓号
+    assert m.url == "https://www.douyu.com/12345"
     assert m.extra["resolved_room_id"] == "796449"
     assert m.extra["is_pretty_id"] is True
     # 两次请求：一次靓号（拿到占位壳）+ 一次真实房间
@@ -276,7 +277,7 @@ def test_pretty_id_unresolvable_raises(monkeypatch):
     monkeypatch.setattr(ad, "_http_get_json", lambda url, timeout=10: PRETTY_PLACEHOLDER)
     monkeypatch.setattr(ad, "_resolve_pretty_id", lambda pid, timeout=10: None)
     with pytest.raises(AdapterError):
-        ad.fetch_room_status("15000")
+        ad.fetch_room_status("12345")
 
 
 def test_pretty_id_page_returns_same_id_raises(monkeypatch):
@@ -308,6 +309,8 @@ def test_resolve_pretty_id_extracts_rid_not_room_id(monkeypatch):
     import urllib.request
 
     class FakeResp:
+        headers = {"Content-Encoding": "identity"}
+
         def read(self):
             return PRETTY_PAGE_HTML.encode()
 

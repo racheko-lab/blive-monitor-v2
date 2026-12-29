@@ -5,6 +5,7 @@ tracking.json
 history.json
 post_tracking.json
 notify_dedup.json
+pending_push.json
 .refresh
 
 # Jekyll / GitHub Pages
